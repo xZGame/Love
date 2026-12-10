@@ -2,8 +2,10 @@ name: Send love message
 
 on:
   schedule:
-    - cron: '0 * * * *'
-  workflow_dispatch:
+    # Каждый час С 09:00 до 23:00 по Москве (UTC+3).
+    # 06:00–20:00 UTC = 09:00–23:00 МСК. Ночью (00:00–09:00) сообщения не уходят.
+    - cron: '0 6-20 * * *'
+  workflow_dispatch:       # ручной запуск для теста
 
 permissions:
   contents: write
@@ -28,7 +30,7 @@ jobs:
       - name: Keep-alive (раз в сутки, чтобы GitHub не отключал расписание)
         if: github.event_name == 'schedule'
         run: |
-          if [ "$(date -u +%H)" = "00" ]; then
+          if [ "$(date -u +%H)" = "06" ]; then
             git config user.name "love-bot"
             git config user.email "love-bot@users.noreply.github.com"
             git commit --allow-empty -m "keep-alive $(date -u +%Y-%m-%d)" || true
