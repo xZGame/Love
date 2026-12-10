@@ -1,0 +1,36 @@
+name: Send love message
+
+on:
+  schedule:
+    - cron: '0 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Send love ❤
+        env:
+          VK_TOKEN: ${{ secrets.VK_TOKEN }}
+        run: python send_love.py
+
+      - name: Keep-alive (раз в сутки, чтобы GitHub не отключал расписание)
+        if: github.event_name == 'schedule'
+        run: |
+          if [ "$(date -u +%H)" = "00" ]; then
+            git config user.name "love-bot"
+            git config user.email "love-bot@users.noreply.github.com"
+            git commit --allow-empty -m "keep-alive $(date -u +%Y-%m-%d)" || true
+            git push || true
+          fi
