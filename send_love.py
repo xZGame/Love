@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Ежечасная отправка сообщения с одним и тем же смыслом — «Люблю тебя» —
-но каждый раз в новой вариации. Отправляется от твоей странички ВК
-конкретному пользователю через VK API (messages.send).
+Отправка сообщения «Люблю тебя» в новой вариации.
 
 Использование:
-    python send_love.py                # отправить сообщение за текущий час
-    python send_love.py --dry-run      # просто показать текст, без отправки
-    python send_love.py --check        # проверить токен и права
-    python send_love.py --index 5      # отправить вариацию №5
+    python send_love.py                # отправить (с защитой от дублей)
+    python send_love.py --dry-run      # показать текст, ничего не отправлять
+    python send_love.py --check        # проверить права токена
+    python send_love.py --force        # отправить даже если вариация уже уходила
+    python send_love.py --index 5      # выбрать вариацию №5
 """
 
 import json
@@ -26,6 +25,7 @@ from variations import VARIATIONS  # noqa: E402
 
 API_BASE = "https://api.vk.com/method/"
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+DEDUP_WINDOW = 3000  # не повторять, если вариация уже уходила меньше чем 50 минут назад
 
 
 def load_config():
@@ -36,15 +36,13 @@ def load_config():
 def get_token():
     token = os.environ.get("VK_TOKEN", "").strip()
     if not token:
-        print("ОШИБКА: не задан токен VK_TOKEN.")
-        print("Локально: export VK_TOKEN=ваш_токен")
-        print("На GitHub: Settings → Secrets and variables → Actions → VK_TOKEN")
+        print("ОШИБКА: не задан токен VK_TOKEN (Settings -> Secrets and variables -> Actions -> VK_TOKEN).")
         sys.exit(1)
     return token
 
 
 def api_call(method, params, token=None, retries=3):
-    """Вызов метода VK API. Возвращает dict с 'response' или бросает SystemExit."""
+    """Вызов метода VK API. При фатальной ошибке — выход с кодом 1."""
     data = dict(params)
     data["v"] = "5.199"
     if token:
@@ -69,19 +67,17 @@ def api_call(method, params, token=None, retries=3):
             err = payload["error"]
             code = err.get("error_code")
             msg = err.get("error_msg", "")
-            if code in (6, 9, 10):  # слишком часто / флуд-контроль — повторяем
+            if code in (6, 9, 10):  # флуд-контроль / слишком часто — повторяем
                 last_err = f"VK error {code}: {msg} (повтор {attempt + 1})"
                 time.sleep(10 * (attempt + 1))
                 continue
             print(f"ОШИБКА VK {code}: {msg}")
             if code == 5:
-                print("→ Токен недействителен. Получите новый по инструкции в README.md")
+                print("-> Токен недействителен. Получите новый по инструкции в README.md")
             elif code == 7:
-                print("→ У токена нет прав messages. Проверьте, что scope включал messages,offline")
+                print("-> У токена нет прав messages.")
             elif code in (901, 902):
-                print("→ Получатель запретил сообщения или её нет в друзьях.")
-            elif code == 15:
-                print("→ Доступ закрыт настройками приватности.")
+                print("-> Получатель запретил сообщения или её нет в друзьях.")
             sys.exit(1)
         return payload.get("response")
     print(f"ОШИБКА: не удалось вызвать {method}: {last_err}")
@@ -89,34 +85,48 @@ def api_call(method, params, token=None, retries=3):
 
 
 def choose_index():
-    """Каждый час — новая вариация. Без повторов, пока не пройдёт весь список."""
+    """Каждый час — своя вариация, без повторов пока не пройдёт весь список."""
     hour = int(time.time()) // 3600
     return hour % len(VARIATIONS)
 
 
+def already_sent_recently(user_id, token):
+    """True, если бот уже отправил вариацию в диалог меньше чем 50 минут назад."""
+    try:
+        history = api_call(
+            "messages.getHistory",
+            {"peer_id": user_id, "count": 10},
+            token=token,
+        )
+    except SystemExit:
+        return False
+    now = time.time()
+    for m in history.get("items", []):
+        if not m.get("out"):
+            continue
+        if m.get("text", "") in VARIATIONS and (now - m.get("date", 0)) < DEDUP_WINDOW:
+            return True
+    return False
+
+
 def send_message(text, user_id, token):
     random_id = random.randint(1, 2 ** 30)
-    resp = api_call(
+    return api_call(
         "messages.send",
         {"user_id": user_id, "message": text, "random_id": random_id},
         token=token,
     )
-    return resp
 
 
 def cmd_check(token):
-    perms = api_call("account.getAppPermissions", {}, token=token)
-    perms = int(perms)
-    has_messages = bool(perms & 4096)     # messages
-    has_offline = bool(perms & 65536)     # offline (бессрочный токен)
+    perms = int(api_call("account.getAppPermissions", {}, token=token))
+    has_messages = bool(perms & 4096)
+    has_offline = bool(perms & 65536)
     print(f"Права токена: {perms}")
-    print(f"  messages (нужно): {'OK ✅' if has_messages else 'НЕТ ❌'}")
-    print(f"  offline   (желательно, бессрочный токен): {'OK ✅' if has_offline else 'НЕТ ❌'}")
-    if has_messages:
-        print("Токен рабочий, можно добавлять в секреты GitHub 🎉")
-        sys.exit(0)
-    print("Токен БЕЗ прав на сообщения. Повторите получение токена (см. README.md)")
-    sys.exit(1)
+    print(f"  messages (нужно): {'OK' if has_messages else 'НЕТ'}")
+    print(f"  offline (бессрочный): {'OK' if has_offline else 'НЕТ'}")
+    print("Токен рабочий." if has_messages else "Токен БЕЗ прав на сообщения.")
+    sys.exit(0 if has_messages else 1)
 
 
 def main():
@@ -144,8 +154,13 @@ def main():
         return
 
     token = get_token()
+
+    if "--force" not in args and already_sent_recently(user_id, token):
+        print("Вариация уже уходила в диалог недавно — пропускаю (защита от дублей).")
+        return
+
     msg_id = send_message(text, user_id, token)
-    print(f"✅ Отправлено! message_id={msg_id}")
+    print(f"Отправлено! message_id={msg_id}")
 
 
 if __name__ == "__main__":
