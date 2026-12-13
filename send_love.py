@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Отправка сообщения «Люблю тебя» в новой вариации.
+Ежедневные сообщения Лизе по расписанию (время московское, UTC+3):
+
+  «Люблю тебя» (вариации):  9:30, 13:30, 15:30, 19:30, 23:30
+  Комплименты (причины):   10:00, 14:00, 18:00, 22:00
 
 Использование:
-    python send_love.py                # отправить (с защитой от дублей)
-    python send_love.py --dry-run      # показать текст, ничего не отправлять
+    python send_love.py                # обычный запуск (по расписанию)
+    python send_love.py --dry-run      # показать текст, не отправлять
     python send_love.py --check        # проверить права токена
-    python send_love.py --force        # отправить даже если вариация уже уходила
-    python send_love.py --index 5      # выбрать вариацию №5
+    python send_love.py --force        # отправить сразу, минуя проверку слота
+    python send_love.py --mode reason  # выбрать режим (love / reason)
+    python send_love.py --index 5      # вариация №5 текущего режима
 """
 
+import datetime
 import json
 import os
 import random
@@ -22,10 +27,28 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from variations import VARIATIONS  # noqa: E402
+from reasons import REASONS  # noqa: E402
 
 API_BASE = "https://api.vk.com/method/"
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
-DEDUP_WINDOW = 3000  # не повторять, если вариация уже уходила меньше чем 50 минут назад
+DEDUP_WINDOW = 3000  # не повторять текст, если он уже уходил меньше чем 50 минут назад
+SLOT_TOLERANCE_MIN = 15  # GitHub может запускать с опозданием — принимаем до 15 минут
+
+# Слоты по Москве: (час, минута) -> режим
+SLOTS = [
+    ((9, 30), "love"),
+    ((10, 0), "reason"),
+    ((13, 30), "love"),
+    ((14, 0), "reason"),
+    ((15, 30), "love"),
+    ((18, 0), "reason"),
+    ((19, 30), "love"),
+    ((22, 0), "reason"),
+    ((23, 30), "love"),
+]
+
+BANKS = {"love": VARIATIONS, "reason": REASONS}
+MODE_NAMES = {"love": "«люблю тебя»", "reason": "комплимент"}
 
 
 def load_config():
@@ -84,14 +107,30 @@ def api_call(method, params, token=None, retries=3):
     sys.exit(1)
 
 
-def choose_index():
-    """Каждый час — своя вариация, без повторов пока не пройдёт весь список."""
+def msk_now():
+    """Текущее время по Москве (UTC+3)."""
+    return datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=3)
+
+
+def current_mode():
+    """Какой режим должен работать сейчас. None — сейчас не время слота."""
+    now = msk_now()
+    now_min = now.hour * 60 + now.minute
+    for (h, m), mode in SLOTS:
+        slot_min = h * 60 + m
+        if slot_min <= now_min < slot_min + SLOT_TOLERANCE_MIN:
+            return mode
+    return None
+
+
+def choose_index(bank):
+    """Каждый слот — своя текстовая позиция, без повторов пока не пройдёт список."""
     hour = int(time.time()) // 3600
-    return hour % len(VARIATIONS)
+    return hour % len(bank)
 
 
-def already_sent_recently(user_id, token):
-    """True, если бот уже отправил вариацию в диалог меньше чем 50 минут назад."""
+def already_sent_recently(user_id, token, bank_set):
+    """True, если текст ЭТОГО банка уже уходил в диалог меньше чем 50 минут назад."""
     try:
         history = api_call(
             "messages.getHistory",
@@ -104,7 +143,7 @@ def already_sent_recently(user_id, token):
     for m in history.get("items", []):
         if not m.get("out"):
             continue
-        if m.get("text", "") in VARIATIONS and (now - m.get("date", 0)) < DEDUP_WINDOW:
+        if m.get("text", "") in bank_set and (now - m.get("date", 0)) < DEDUP_WINDOW:
             return True
     return False
 
@@ -137,17 +176,41 @@ def main():
     if "--check" in args:
         cmd_check(get_token())
 
-    idx = choose_index()
-    if "--index" in args:
+    manual = "--force" in args or "--mode" in args
+
+    mode = current_mode()
+    if "--mode" in args:
         try:
-            idx = int(args[args.index("--index") + 1]) % len(VARIATIONS)
-        except (ValueError, IndexError):
-            print("ОШИБКА: --index требует номер вариации")
+            mode = args[args.index("--mode") + 1]
+        except IndexError:
+            mode = None
+        if mode not in BANKS:
+            print("ОШИБКА: --mode принимает love или reason")
             sys.exit(1)
 
-    text = VARIATIONS[idx]
-    stamp = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
-    print(f"[{stamp}] вариация #{idx + 1}/{len(VARIATIONS)}: {text}")
+    if mode is None:
+        if not manual:
+            slots = ", ".join(
+                f"{h:02d}:{m:02d}" for (h, m), _ in SLOTS
+            )
+            print(f"Сейчас не время слота. Слоты (МСК): {slots}.")
+            print("Для теста: --force или --mode love|reason")
+            return
+        mode = "love"
+
+    bank = BANKS[mode]
+
+    idx = choose_index(bank)
+    if "--index" in args:
+        try:
+            idx = int(args[args.index("--index") + 1]) % len(bank)
+        except (ValueError, IndexError):
+            print("ОШИБКА: --index требует номер текста")
+            sys.exit(1)
+
+    text = bank[idx]
+    stamp = msk_now().strftime("%Y-%m-%d %H:%M МСК")
+    print(f"[{stamp}] режим={MODE_NAMES[mode]} №{idx + 1}/{len(bank)}: {text}")
 
     if "--dry-run" in args:
         print("(dry-run — ничего не отправлено)")
@@ -155,8 +218,8 @@ def main():
 
     token = get_token()
 
-    if "--force" not in args and already_sent_recently(user_id, token):
-        print("Вариация уже уходила в диалог недавно — пропускаю (защита от дублей).")
+    if not manual and already_sent_recently(user_id, token, set(bank)):
+        print("Этот текст уже уходил недавно — пропускаю (защита от дублей).")
         return
 
     msg_id = send_message(text, user_id, token)
