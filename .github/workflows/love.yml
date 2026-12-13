@@ -2,10 +2,16 @@ name: Send love message
 
 on:
   schedule:
-    # 3 попытки в час: :07, :27, :47 (09:07–23:47 МСК).
-    # GitHub у новых репозиториев часто теряет слоты — лишние попытки спасают.
-    - cron: '7,27,47 6-20 * * *'
+    # Запасной расписание на случай, если cron-job.org ляжет.
+    # Основной таймер — внешний (cron-job.org); время слоты фильтрует сам скрипт.
+    - cron: '30 6,10,12,16,20 * * *'   # 09:30, 13:30, 15:30, 19:30, 23:30 МСК — «люблю тебя»
+    - cron: '0 7,11,15,19 * * *'       # 10:00, 14:00, 18:00, 22:00 МСК — комплименты
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'Принудительная отправка сейчас (1 = отправить)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -25,12 +31,12 @@ jobs:
       - name: Send love
         env:
           VK_TOKEN: ${{ secrets.VK_TOKEN }}
-        run: python send_love.py
+        run: python send_love.py ${{ github.event.inputs.force == '1' && '--force' || '' }}
 
       - name: Keep-alive (раз в сутки, чтобы GitHub не отключал расписание)
         if: github.event_name == 'schedule'
         run: |
-          if [ "$(date -u +%H%M)" = "0607" ]; then
+          if [ "$(date -u +%H%M)" = "0630" ]; then
             git config user.name "love-bot"
             git config user.email "love-bot@users.noreply.github.com"
             git commit --allow-empty -m "keep-alive $(date -u +%Y-%m-%d)" || true
